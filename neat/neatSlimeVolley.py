@@ -42,7 +42,7 @@ batch_forward = vmap(forward_pass, in_axes=(0, 0, 0))
 task = SlimeVolley(test=False)
 
 @jit
-def evaluate_population(adj_batch, weights_batch, key):
+def evaluate_population(adj_batch, weights_batch, key, hit_reward_weight):
     keys = random.split(key, POP_SIZE)
     state = task.reset(keys)
     
@@ -51,6 +51,10 @@ def evaluate_population(adj_batch, weights_batch, key):
         actions = batch_forward(weights_batch, adj_batch, prev_state.obs)
         state, reward, done = task.step(prev_state, actions)
         
+        # 0. Survival Bonus (Time Bonus)
+        # Prevents agents from standing still and letting the ball drop.
+        reward += 0.001
+
         # 1. Winning/Losing a Point (+10/-10)
         reward *= 10.0
         
@@ -63,10 +67,10 @@ def evaluate_population(adj_batch, weights_batch, key):
         d2 = (ball_x - agent_x)**2 + (ball_y - agent_y)**2
         dist = jnp.sqrt(d2)
         
-        # Event-based touching reward: +0.5
-        reward += jnp.where(d2 <= 4.5, 0.5, 0.0)
+        # Event-based touching reward: scaled by hit_reward_weight (Annealing)
+        reward += jnp.where(d2 <= 4.5, hit_reward_weight, 0.0)
         
-        # Proximity bonus: encourages tracking the ball (Increased to 0.1)
+        # Proximity bonus: encourages tracking the ball
         reward += (1.0 / (1.0 + dist)) * 0.1
         
         # Movement incentive: moving towards the ball
@@ -205,7 +209,17 @@ def run_experiment(generations=100):
 
     for gen in range(1, generations + 1):
         key, eval_key = random.split(key)
-        batch_fitness = evaluate_population(jnp.stack(population_adj), jnp.stack(population_weights), eval_key)
+        
+        # Hit Reward Annealing: Start high (2.0) to encourage contact, 
+        # decay to 0.5 over 500 generations to focus on winning.
+        hit_reward_weight = jnp.where(gen < 500, 2.0 - (gen / 500.0) * 1.5, 0.5)
+        
+        batch_fitness = evaluate_population(
+            jnp.stack(population_adj), 
+            jnp.stack(population_weights), 
+            eval_key,
+            hit_reward_weight
+        )
         
         fitness_np = np.array(batch_fitness)
         best_gen_idx = np.argmax(fitness_np)
