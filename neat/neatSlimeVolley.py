@@ -256,13 +256,14 @@ def run_experiment(generations=100):
     for gen in range(1, generations + 1):
         key, eval_key = random.split(key)
         
-        # Triple Annealing Strategy:
-        hit_reward_weight = jnp.where(gen < 500, 5.0 - (gen / 500.0) * 4.5, 0.5)
-        net_reward_weight = jnp.where(gen < 500, 20.0 - (gen / 500.0) * 19.0, 1.0)
-        prox_reward_weight = jnp.where(gen < 500, 1.0 - (gen / 500.0) * 0.9, 0.1)
+        # Triple Annealing Strategy (Accelerated for 200 gen run):
+        # Decay over 100 gens instead of 500.
+        hit_reward_weight = jnp.where(gen < 100, 5.0 - (gen / 100.0) * 4.5, 0.5)
+        net_reward_weight = jnp.where(gen < 100, 20.0 - (gen / 100.0) * 19.0, 1.0)
+        prox_reward_weight = jnp.where(gen < 100, 1.0 - (gen / 100.0) * 0.9, 0.1)
         
-        # Curriculum: Stationary opponent for first 300 generations
-        stationary_opp = gen < 300
+        # Curriculum: Stationary opponent for first 50 generations
+        stationary_opp = gen < 50
         
         batch_fitness = evaluate_population(
             jnp.stack(population_adj), 
@@ -283,7 +284,7 @@ def run_experiment(generations=100):
         else:
             stagnant_count += 1
         
-        is_stagnant = stagnant_count > 100
+        is_stagnant = stagnant_count > 30
         new_adj, new_weights = [best_adj], [best_weights]
         
         if is_stagnant:
@@ -322,4 +323,4 @@ def run_experiment(generations=100):
     visualize_results(best_adj, best_weights, fitness_history, "slimevolley")
 
 if __name__ == "__main__":
-    run_experiment(generations=2000)
+    run_experiment(generations=200)
