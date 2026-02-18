@@ -42,7 +42,7 @@ batch_forward = vmap(forward_pass, in_axes=(0, 0, 0))
 task = SlimeVolley(test=False)
 
 @jit
-def evaluate_population(adj_batch, weights_batch, key, hit_reward_weight, net_reward_weight):
+def evaluate_population(adj_batch, weights_batch, key, hit_reward_weight, net_reward_weight, prox_reward_weight):
     keys = random.split(key, POP_SIZE)
     state = task.reset(keys)
     
@@ -94,8 +94,8 @@ def evaluate_population(adj_batch, weights_batch, key, hit_reward_weight, net_re
         # Event-based touching reward: scaled by hit_reward_weight (Annealing)
         reward += jnp.where(d2 <= 4.5, hit_reward_weight, 0.0)
         
-        # Proximity bonus: encourages tracking the ball
-        reward += (1.0 / (1.0 + dist)) * 0.1
+        # Proximity bonus: encourages tracking the ball (Scaled by prox_reward_weight)
+        reward += (1.0 / (1.0 + dist)) * prox_reward_weight
         
         # Movement incentive: moving towards the ball
         prev_ball_x = prev_state.game_state.ball.x
@@ -234,18 +234,21 @@ def run_experiment(generations=100):
     for gen in range(1, generations + 1):
         key, eval_key = random.split(key)
         
-        # Dual Annealing Strategy:
+        # Triple Annealing Strategy:
         # 1. Hit Reward: Start at 5.0, decay to 0.5 over 500 gens.
         # 2. Net Reward: Start at 20.0, decay to 1.0 over 500 gens.
-        hit_reward_weight = jnp.where(gen < 500, 3.0 - (gen / 500.0) * 4.5, 0.5)
-        net_reward_weight = jnp.where(gen < 500, 6.0 - (gen / 500.0) * 19.0, 1.0)
+        # 3. Prox Reward: Start at 1.0, decay to 0.1 over 500 gens.
+        hit_reward_weight = jnp.where(gen < 500, 5.0 - (gen / 500.0) * 4.5, 0.5)
+        net_reward_weight = jnp.where(gen < 500, 20.0 - (gen / 500.0) * 19.0, 1.0)
+        prox_reward_weight = jnp.where(gen < 500, 1.0 - (gen / 500.0) * 0.9, 0.1)
         
         batch_fitness = evaluate_population(
             jnp.stack(population_adj), 
             jnp.stack(population_weights), 
             eval_key,
             hit_reward_weight,
-            net_reward_weight
+            net_reward_weight,
+            prox_reward_weight
         )
         
         fitness_np = np.array(batch_fitness)
