@@ -54,7 +54,7 @@ def evaluate_population(adj_batch, weights_batch, key):
         # 1. Winning/Losing a Point (+10/-10)
         reward *= 10.0
         
-        # 2. Touching Ball (+0.5) and Proximity Reward
+        # 2. Distance and Proximity
         ball_x = state.game_state.ball.x
         ball_y = state.game_state.ball.y
         agent_x = state.game_state.agent_right.x
@@ -66,13 +66,27 @@ def evaluate_population(adj_batch, weights_batch, key):
         # Event-based touching reward: +0.5
         reward += jnp.where(d2 <= 4.5, 0.5, 0.0)
         
-        # Proximity bonus: encourages tracking the ball
-        reward += (1.0 / (1.0 + dist)) * 0.01
+        # Proximity bonus: encourages tracking the ball (Increased to 0.1)
+        reward += (1.0 / (1.0 + dist)) * 0.1
+        
+        # Movement incentive: moving towards the ball
+        prev_ball_x = prev_state.game_state.ball.x
+        prev_ball_y = prev_state.game_state.ball.y
+        prev_agent_x = prev_state.game_state.agent_right.x
+        prev_agent_y = prev_state.game_state.agent_right.y
+        prev_d2 = (prev_ball_x - prev_agent_x)**2 + (prev_ball_y - prev_agent_y)**2
+        prev_dist = jnp.sqrt(prev_d2)
+        
+        ball_approaching = prev_dist - dist
+        reward += jnp.where(ball_approaching > 0, 0.05, 0.0)
+        
+        # Wall Penalty: penalize being too far from the net (x=0)
+        reward -= jnp.abs(agent_x) * 0.001
         
         # 3. Ball crosses net (+1.0)
-        prev_ball_x = prev_state.game_state.ball.x
+        prev_ball_x_val = prev_state.game_state.ball.x
         curr_ball_x = state.game_state.ball.x
-        crossed_net = (prev_ball_x > 0) & (curr_ball_x < 0)
+        crossed_net = (prev_ball_x_val > 0) & (curr_ball_x < 0)
         reward += jnp.where(crossed_net, 1.0, 0.0)
         
         return (state, total_reward + reward), None
@@ -117,8 +131,8 @@ def mutate_add_node(adj, weights, key):
 
 def mutate_weights(weights, key):
     k1, k2 = random.split(key)
-    jitter = random.normal(k1, weights.shape) * 0.1
-    reset_mask = random.uniform(k2, weights.shape) < 0.05
+    jitter = random.normal(k1, weights.shape) * 0.2
+    reset_mask = random.uniform(k2, weights.shape) < 0.1
     resets = random.normal(k2, weights.shape) * 1.0
     return jnp.where(reset_mask, resets, weights + jitter)
 
