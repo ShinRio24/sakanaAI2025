@@ -13,15 +13,15 @@ sys.path.insert(0, os.path.join(os.getcwd(), 'evojax'))
 from evojax.task.slimevolley import SlimeVolley
 
 # --- CONFIGURATION ---
-MAX_NODES = 32
+MAX_NODES = 48
 INPUT_IDX = jnp.arange(12) 
 BIAS_IDX = 12 
 OUTPUT_IDX = jnp.arange(MAX_NODES - 3, MAX_NODES) # 3 outputs: forward, backward, jump
 START_HIDDEN_IDX = 13
 LEARNING_RATE = 0.05
-TRAINING_STEPS = 0 # No backprop for RL, relying on structural and weight evolution
+TRAINING_STEPS = 0 
 COMPLEXITY_PENALTY = 0.001 
-POP_SIZE = 40 
+POP_SIZE = 128 
 
 # --- 1. THE JAX ENGINE ---
 @jit
@@ -42,38 +42,49 @@ batch_forward = vmap(forward_pass, in_axes=(0, 0, 0))
 task = SlimeVolley(test=False)
 
 @jit
-def evaluate_population(adj_batch, weights_batch, key, hit_reward_weight, net_reward_weight, prox_reward_weight):
+def evaluate_population(adj_batch, weights_batch, key, hit_reward_weight, net_reward_weight, prox_reward_weight, stationary_opp=False):
     keys = random.split(key, POP_SIZE)
     state = task.reset(keys)
     
     def body_fn(carry, _):
         prev_state, total_reward = carry
         
-        # --- Transform to Relative Coordinates ---
+        # --- Transform and Normalize to Relative Coordinates ---
         # Raw obs: [x, y, vx, vy, bx, by, bvx, bvy, ox, oy, ovx, ovy] (all / 10.0)
-        obs = prev_state.obs
+        # We undo the /10.0 and apply our own normalization.
+        obs = prev_state.obs * 10.0 
         rel_obs = jnp.zeros_like(obs)
         
-        # 1. Agent self-velocity (keep raw)
-        rel_obs = rel_obs.at[:, 2:4].set(obs[:, 2:4])
+        # 1. Agent self-velocity (/ 20.0)
+        rel_obs = rel_obs.at[:, 2:4].set(obs[:, 2:4] / 20.0)
         
-        # 2. Relative Ball Position (bx - x, by - y)
-        rel_obs = rel_obs.at[:, 4].set(obs[:, 4] - obs[:, 0])
-        rel_obs = rel_obs.at[:, 5].set(obs[:, 5] - obs[:, 1])
+        # 2. Relative Ball Position (/ 24.0)
+        rel_obs = rel_obs.at[:, 4].set((obs[:, 4] - obs[:, 0]) / 24.0)
+        rel_obs = rel_obs.at[:, 5].set((obs[:, 5] - obs[:, 1]) / 24.0)
         
-        # 3. Ball Velocity (keep raw)
-        rel_obs = rel_obs.at[:, 6:8].set(obs[:, 6:8])
+        # 3. Ball Velocity (/ 20.0)
+        rel_obs = rel_obs.at[:, 6:8].set(obs[:, 6:8] / 20.0)
         
-        # 4. Relative Opponent Position (ox - x, oy - y)
-        rel_obs = rel_obs.at[:, 8].set(obs[:, 8] - obs[:, 0])
-        rel_obs = rel_obs.at[:, 9].set(obs[:, 9] - obs[:, 1])
+        # 4. Relative Opponent Position (/ 24.0)
+        rel_obs = rel_obs.at[:, 8].set((obs[:, 8] - obs[:, 0]) / 24.0)
+        rel_obs = rel_obs.at[:, 9].set((obs[:, 9] - obs[:, 1]) / 24.0)
         
-        # 5. Opponent Velocity (keep raw)
-        rel_obs = rel_obs.at[:, 10:12].set(obs[:, 10:12])
-        
-        # Note: Index 0 and 1 (Agent X, Y) are now effectively 0.
+        # 5. Opponent Velocity (/ 20.0)
+        rel_obs = rel_obs.at[:, 10:12].set(obs[:, 10:12] / 20.0)
         
         actions = batch_forward(weights_batch, adj_batch, rel_obs)
+        
+        # Curriculum: If stationary_opp is True, overwrite opponent actions
+        # Opponent is state.game_state.action_left
+        cur_game = prev_state.game_state
+        if stationary_opp:
+            # Force opponent to be stationary: flag=1 (manual), action=[0,0,0]
+            cur_game = cur_game.replace(
+                action_left_flag=jnp.ones(POP_SIZE, dtype=jnp.int32),
+                action_left=jnp.zeros((POP_SIZE, 3))
+            )
+            prev_state = prev_state.replace(game_state=cur_game)
+
         state, reward, done = task.step(prev_state, actions)
         
         # 0. Survival Bonus (Time Bonus)
@@ -164,12 +175,23 @@ def mutate_weights(weights, key):
     resets = random.normal(k2, weights.shape) * 1.0
     return jnp.where(reset_mask, resets, weights + jitter)
 
+def crossover(adj1, w1, adj2, w2, key):
+    # Combine structures: any connection in either parent
+    child_adj = jnp.where((adj1 > 0) | (adj2 > 0), 1.0, 0.0)
+    # Average weights for common connections, take from p1 or p2 for disjoint
+    k1, k2 = random.split(key)
+    avg_w = (w1 + w2) / 2.0
+    # For disjoint genes, we can just use the sum since the other weight is 0
+    # Actually, jnp.where is cleaner
+    child_w = jnp.where((adj1 > 0) & (adj2 > 0), avg_w, jnp.where(adj1 > 0, w1, w2))
+    return child_adj, child_w
+
 def mutate_structure(adj, weights, key, stagnant=False):
     k1, k2, k3 = random.split(key, 3)
     r = random.uniform(k1)
     
-    node_prob = 0.4 if stagnant else 0.1
-    conn_prob = 0.8 if stagnant else 0.3
+    node_prob = 0.4 if stagnant else 0.05
+    conn_prob = 0.8 if stagnant else 0.2
     
     if r < node_prob:
         new_adj, new_weights, success = mutate_add_node(adj, weights, k2)
@@ -180,9 +202,8 @@ def mutate_structure(adj, weights, key, stagnant=False):
         new_adj, new_weights = adj, mutate_weights(weights, k3)
     return new_adj, new_weights
 
-def tournament_selection(fitness, key, k=3):
+def tournament_selection(fitness, key, k=5):
     candidates = random.choice(key, jnp.arange(POP_SIZE), shape=(k,), replace=False)
-    # We maximize fitness in RL
     return candidates[jnp.argmax(fitness[candidates])]
 
 # --- 4. VISUALIZATION ---
@@ -235,12 +256,12 @@ def run_experiment(generations=100):
         key, eval_key = random.split(key)
         
         # Triple Annealing Strategy:
-        # 1. Hit Reward: Start at 5.0, decay to 0.5 over 500 gens.
-        # 2. Net Reward: Start at 20.0, decay to 1.0 over 500 gens.
-        # 3. Prox Reward: Start at 1.0, decay to 0.1 over 500 gens.
         hit_reward_weight = jnp.where(gen < 500, 5.0 - (gen / 500.0) * 4.5, 0.5)
         net_reward_weight = jnp.where(gen < 500, 20.0 - (gen / 500.0) * 19.0, 1.0)
         prox_reward_weight = jnp.where(gen < 500, 1.0 - (gen / 500.0) * 0.9, 0.1)
+        
+        # Curriculum: Stationary opponent for first 300 generations
+        stationary_opp = gen < 300
         
         batch_fitness = evaluate_population(
             jnp.stack(population_adj), 
@@ -248,7 +269,8 @@ def run_experiment(generations=100):
             eval_key,
             hit_reward_weight,
             net_reward_weight,
-            prox_reward_weight
+            prox_reward_weight,
+            stationary_opp
         )
         
         fitness_np = np.array(batch_fitness)
@@ -272,16 +294,28 @@ def run_experiment(generations=100):
                 new_adj.append(a); new_weights.append(w)
             stagnant_count = 0
         else:
-            # Normal Tournament Selection and Mutation
+            # Selection, Crossover, and Mutation
             for _ in range(POP_SIZE - 1):
-                key, k_t, k_m = random.split(key, 3)
-                p_idx = tournament_selection(batch_fitness, k_t)
-                c_a, c_w = mutate_structure(population_adj[p_idx], population_weights[p_idx], k_m)
+                key, k_t1, k_t2, k_c, k_m = random.split(key, 5)
+                # Select two parents
+                p1_idx = tournament_selection(batch_fitness, k_t1)
+                p2_idx = tournament_selection(batch_fitness, k_t2)
+                
+                # Crossover (50% chance)
+                if random.uniform(k_c) < 0.5:
+                    c_a, c_w = crossover(population_adj[p1_idx], population_weights[p1_idx],
+                                        population_adj[p2_idx], population_weights[p2_idx], k_c)
+                else:
+                    c_a, c_w = population_adj[p1_idx], population_weights[p1_idx]
+                
+                # Mutation
+                c_a, c_w = mutate_structure(c_a, c_w, k_m)
                 new_adj.append(c_a); new_weights.append(c_w)
         
         population_adj, population_weights = new_adj, new_weights
         if gen % 5 == 0: 
-            print(f"Gen {gen} | Best Fitness: {best_overall_fitness:.3f} | Conn: {int(jnp.sum(best_adj))}")
+            opp_str = "Stationary" if stationary_opp else "Active"
+            print(f"Gen {gen} | Best: {best_overall_fitness:.3f} | Conn: {int(jnp.sum(best_adj))} | Opp: {opp_str}")
         fitness_history.append(float(best_overall_fitness))
     
     visualize_results(best_adj, best_weights, fitness_history, "slimevolley")
