@@ -265,6 +265,14 @@ def run_experiment(generations=100):
         # Curriculum: Stationary opponent for first 50 generations
         stationary_opp = gen < 50
         
+        # RESET METRICS ON CURRICULUM CHANGE
+        # When switching from Stationary to Active (Gen 50), previous fitness scores are invalid.
+        # We must reset to prevent false stagnation and allow the new "Active" fitness to register.
+        if gen == 50:
+            print(f"Gen {gen} | !!! CURRICULUM SWITCH: RESETTING BEST FITNESS !!!")
+            best_overall_fitness = -float('inf')
+            stagnant_count = 0
+        
         batch_fitness = evaluate_population(
             jnp.stack(population_adj), 
             jnp.stack(population_weights), 
