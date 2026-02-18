@@ -210,9 +210,9 @@ def run_experiment(generations=100):
     for gen in range(1, generations + 1):
         key, eval_key = random.split(key)
         
-        # Hit Reward Annealing: Start high (2.0) to encourage contact, 
+        # Hit Reward Annealing: Start very high (10.0) to prioritize contact, 
         # decay to 0.5 over 500 generations to focus on winning.
-        hit_reward_weight = jnp.where(gen < 500, 2.0 - (gen / 500.0) * 1.5, 0.5)
+        hit_reward_weight = jnp.where(gen < 500, 10.0 - (gen / 500.0) * 9.5, 0.5)
         
         batch_fitness = evaluate_population(
             jnp.stack(population_adj), 
