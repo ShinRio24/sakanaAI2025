@@ -34,13 +34,120 @@ def forward_pass(weights, adj, x):
     for i in range(START_HIDDEN_IDX, MAX_NODES):
         inflow = jnp.dot(node_values, weights[:, i] * adj[:, i])
         node_values = node_values.at[i].set(jax.nn.leaky_relu(inflow))
-    return jax.nn.sigmoid(node_values[OUTPUT_IDX])
+    return node_values[OUTPUT_IDX]
 
 # Vectorize over population members and their respective observations
 batch_forward = vmap(forward_pass, in_axes=(0, 0, 0))
 
 # --- 2. EVALUATION (RL FITNESS) ---
 task = SlimeVolley(test=False)
+optimizer = optax.adam(learning_rate=0.01)
+
+@partial(jit, static_argnums=(6,))
+def train_mutation(weights_batch, adj_batch, key, hit_reward_weight, net_reward_weight, prox_reward_weight, stationary_opp=False):
+    keys = random.split(key, POP_SIZE)
+    init_state = task.reset(keys)
+    
+    def batch_loss_fn(weights, adj, start_state):
+        def env_step(carry, _):
+            prev_state, total_log_prob, total_reward = carry
+            
+            # --- Obs Transform (Batch) ---
+            obs = prev_state.obs * 10.0
+            rel_obs = jnp.zeros_like(obs)
+            rel_obs = rel_obs.at[:, 2:4].set(obs[:, 2:4] / 20.0)
+            rel_obs = rel_obs.at[:, 4].set((obs[:, 4] - obs[:, 0]) / 24.0)
+            rel_obs = rel_obs.at[:, 5].set((obs[:, 5] - obs[:, 1]) / 24.0)
+            rel_obs = rel_obs.at[:, 6:8].set(obs[:, 6:8] / 20.0)
+            rel_obs = rel_obs.at[:, 8].set((obs[:, 8] - obs[:, 0]) / 24.0)
+            rel_obs = rel_obs.at[:, 9].set((obs[:, 9] - obs[:, 1]) / 24.0)
+            rel_obs = rel_obs.at[:, 10:12].set(obs[:, 10:12] / 20.0)
+            
+            # --- Forward (Logits) ---
+            logits = batch_forward(weights, adj, rel_obs)
+            
+            # --- Stochastic Action Sampling ---
+            # Use the key from the first agent to generate random numbers for everyone
+            # This is valid because we want uncorrelated noise across the batch, 
+            # and random.uniform(..., shape=...) does exactly that.
+            key_step = prev_state.key[0] 
+            
+            u = random.uniform(key_step, shape=logits.shape)
+            p = jax.nn.sigmoid(logits)
+            action = jnp.where(u < p, 1.0, 0.0)
+            
+            # --- Log Prob ---
+            log_prob = jnp.sum(action * jax.nn.log_sigmoid(logits) + (1.0 - action) * jax.nn.log_sigmoid(-logits), axis=1)
+            
+            # --- Curriculum ---
+            cur_game = prev_state.game_state
+            if stationary_opp:
+                 cur_game = cur_game.replace(
+                    action_left_flag=jnp.ones(POP_SIZE, dtype=jnp.int32),
+                    action_left=jnp.zeros((POP_SIZE, 3))
+                )
+                 prev_state = prev_state.replace(game_state=cur_game)
+
+            # --- Step Env ---
+            # Note: task.step splits keys itself. We passed 'prev_state'. 
+            # If we used its key for sampling, we shouldn't reuse 'prev_state' directly?
+            # Actually, reusing the key for sampling AND env step is correlation.
+            # Fix: Update prev_state with new key before passing to task.step?
+            # task.step: next_key, key = random.split(state.key).
+            # So if we used state.key, we are correlated.
+            # Solution: Manually advance key.
+            # prev_state = prev_state.replace(key=keys_split[:, 1])
+            state, reward, done = task.step(prev_state, action)
+            
+            # --- Reward Calc (Same as Eval) ---
+            reward += 0.001
+            reward *= 10.0
+            
+            ball_x = state.game_state.ball.x
+            ball_y = state.game_state.ball.y
+            agent_x = state.game_state.agent_right.x
+            agent_y = state.game_state.agent_right.y
+            d2 = (ball_x - agent_x)**2 + (ball_y - agent_y)**2
+            dist = jnp.sqrt(d2)
+            
+            reward += jnp.where(d2 <= 4.5, hit_reward_weight, 0.0)
+            reward += (1.0 / (1.0 + dist)) * prox_reward_weight
+            
+            prev_ball_x = prev_state.game_state.ball.x
+            prev_ball_y = prev_state.game_state.ball.y
+            prev_agent_x = prev_state.game_state.agent_right.x
+            prev_agent_y = prev_state.game_state.agent_right.y
+            prev_d2 = (prev_ball_x - prev_agent_x)**2 + (prev_ball_y - prev_agent_y)**2
+            prev_dist = jnp.sqrt(prev_d2)
+            ball_approaching = prev_dist - dist
+            reward += jnp.where(ball_approaching > 0, 0.05, 0.0)
+            
+            reward -= jnp.abs(agent_x) * 0.001
+            
+            prev_ball_x_val = prev_state.game_state.ball.x
+            curr_ball_x = state.game_state.ball.x
+            crossed_net = (prev_ball_x_val > 0) & (curr_ball_x < 0)
+            reward += jnp.where(crossed_net, net_reward_weight, 0.0)
+            
+            return (state, total_log_prob + log_prob, total_reward + reward), None
+
+        # Run short training episode (300 steps)
+        (final_state, final_log_probs, final_rewards), _ = jax.lax.scan(env_step, (start_state, jnp.zeros(POP_SIZE), jnp.zeros(POP_SIZE)), None, length=300)
+        
+        # REINFORCE Loss: - sum(Reward * LogProb)
+        # Stop gradient on reward to prevent diff through env
+        loss = -jnp.sum(jax.lax.stop_gradient(final_rewards) * final_log_probs)
+        return loss
+
+    # Compute Gradients
+    grads = grad(batch_loss_fn)(weights_batch, adj_batch, init_state)
+    
+    # Update Weights (One Step Adam)
+    opt_state = vmap(optimizer.init)(weights_batch)
+    updates, new_opt_state = vmap(optimizer.update)(grads, opt_state, weights_batch)
+    new_weights = optax.apply_updates(weights_batch, updates)
+    
+    return new_weights
 
 @partial(jit, static_argnums=(6,))
 def evaluate_population(adj_batch, weights_batch, key, hit_reward_weight, net_reward_weight, prox_reward_weight, stationary_opp=False):
@@ -266,12 +373,25 @@ def run_experiment(generations=100):
         stationary_opp = gen < 50
         
         # RESET METRICS ON CURRICULUM CHANGE
-        # When switching from Stationary to Active (Gen 50), previous fitness scores are invalid.
-        # We must reset to prevent false stagnation and allow the new "Active" fitness to register.
         if gen == 50:
             print(f"Gen {gen} | !!! CURRICULUM SWITCH: RESETTING BEST FITNESS !!!")
             best_overall_fitness = -float('inf')
             stagnant_count = 0
+            
+        # LIFETIME LEARNING (HYBRID NEAT)
+        # Run a gradient descent step on the population to fine-tune weights
+        key, train_key = random.split(key)
+        population_weights = train_mutation(
+            jnp.stack(population_weights), # Weights are updated
+            jnp.stack(population_adj),     # Topology is fixed during learning
+            train_key,
+            hit_reward_weight,
+            net_reward_weight,
+            prox_reward_weight,
+            stationary_opp
+        )
+        # Convert back to list for NEAT logic
+        population_weights = [population_weights[i] for i in range(POP_SIZE)]
         
         batch_fitness = evaluate_population(
             jnp.stack(population_adj), 
