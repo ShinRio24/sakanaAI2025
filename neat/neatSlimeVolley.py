@@ -48,7 +48,33 @@ def evaluate_population(adj_batch, weights_batch, key, hit_reward_weight, net_re
     
     def body_fn(carry, _):
         prev_state, total_reward = carry
-        actions = batch_forward(weights_batch, adj_batch, prev_state.obs)
+        
+        # --- Transform to Relative Coordinates ---
+        # Raw obs: [x, y, vx, vy, bx, by, bvx, bvy, ox, oy, ovx, ovy] (all / 10.0)
+        obs = prev_state.obs
+        rel_obs = jnp.zeros_like(obs)
+        
+        # 1. Agent self-velocity (keep raw)
+        rel_obs = rel_obs.at[2:4].set(obs[:, 2:4])
+        
+        # 2. Relative Ball Position (bx - x, by - y)
+        rel_obs = rel_obs.at[4].set(obs[:, 4] - obs[:, 0])
+        rel_obs = rel_obs.at[5].set(obs[:, 5] - obs[:, 1])
+        
+        # 3. Ball Velocity (keep raw)
+        rel_obs = rel_obs.at[6:8].set(obs[:, 6:8])
+        
+        # 4. Relative Opponent Position (ox - x, oy - y)
+        rel_obs = rel_obs.at[8].set(obs[:, 8] - obs[:, 0])
+        rel_obs = rel_obs.at[9].set(obs[:, 9] - obs[:, 1])
+        
+        # 5. Opponent Velocity (keep raw)
+        rel_obs = rel_obs.at[10:12].set(obs[:, 10:12])
+        
+        # Note: Index 0 and 1 (Agent X, Y) are now effectively 0 or can be used for 
+        # other relative features. We leave them as 0 to maintain input shape.
+        
+        actions = batch_forward(weights_batch, adj_batch, rel_obs)
         state, reward, done = task.step(prev_state, actions)
         
         # 0. Survival Bonus (Time Bonus)
@@ -212,8 +238,8 @@ def run_experiment(generations=100):
         # Dual Annealing Strategy:
         # 1. Hit Reward: Start at 5.0, decay to 0.5 over 500 gens.
         # 2. Net Reward: Start at 20.0, decay to 1.0 over 500 gens.
-        hit_reward_weight = jnp.where(gen < 500, 5.0 - (gen / 500.0) * 4.5, 0.5)
-        net_reward_weight = jnp.where(gen < 500, 20.0 - (gen / 500.0) * 19.0, 1.0)
+        hit_reward_weight = jnp.where(gen < 500, 3.0 - (gen / 500.0) * 4.5, 0.5)
+        net_reward_weight = jnp.where(gen < 500, 6.0 - (gen / 500.0) * 19.0, 1.0)
         
         batch_fitness = evaluate_population(
             jnp.stack(population_adj), 
