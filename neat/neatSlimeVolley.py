@@ -210,10 +210,10 @@ def run_experiment(generations=100):
         key, eval_key = random.split(key)
         
         # Dual Annealing Strategy:
-        # 1. Hit Reward: Start at 10.0, decay to 0.5 over 500 gens.
-        # 2. Net Reward: Start at 10.0, decay to 1.0 over 500 gens.
-        hit_reward_weight = jnp.where(gen < 500, 10.0 - (gen / 500.0) * 9.5, 0.5)
-        net_reward_weight = jnp.where(gen < 500, 10.0 - (gen / 500.0) * 9.0, 1.0)
+        # 1. Hit Reward: Start at 5.0, decay to 0.5 over 500 gens.
+        # 2. Net Reward: Start at 20.0, decay to 1.0 over 500 gens.
+        hit_reward_weight = jnp.where(gen < 500, 5.0 - (gen / 500.0) * 4.5, 0.5)
+        net_reward_weight = jnp.where(gen < 500, 20.0 - (gen / 500.0) * 19.0, 1.0)
         
         batch_fitness = evaluate_population(
             jnp.stack(population_adj), 
