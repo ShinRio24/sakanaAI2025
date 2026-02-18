@@ -42,7 +42,7 @@ batch_forward = vmap(forward_pass, in_axes=(0, 0, 0))
 task = SlimeVolley(test=False)
 
 @jit
-def evaluate_population(adj_batch, weights_batch, key, hit_reward_weight):
+def evaluate_population(adj_batch, weights_batch, key, hit_reward_weight, net_reward_weight):
     keys = random.split(key, POP_SIZE)
     state = task.reset(keys)
     
@@ -52,7 +52,6 @@ def evaluate_population(adj_batch, weights_batch, key, hit_reward_weight):
         state, reward, done = task.step(prev_state, actions)
         
         # 0. Survival Bonus (Time Bonus)
-        # Prevents agents from standing still and letting the ball drop.
         reward += 0.001
 
         # 1. Winning/Losing a Point (+10/-10)
@@ -87,11 +86,11 @@ def evaluate_population(adj_batch, weights_batch, key, hit_reward_weight):
         # Wall Penalty: penalize being too far from the net (x=0)
         reward -= jnp.abs(agent_x) * 0.001
         
-        # 3. Ball crosses net (+1.0)
+        # 3. Ball crosses net (Scaled by net_reward_weight)
         prev_ball_x_val = prev_state.game_state.ball.x
         curr_ball_x = state.game_state.ball.x
         crossed_net = (prev_ball_x_val > 0) & (curr_ball_x < 0)
-        reward += jnp.where(crossed_net, 1.0, 0.0)
+        reward += jnp.where(crossed_net, net_reward_weight, 0.0)
         
         return (state, total_reward + reward), None
 
@@ -210,15 +209,18 @@ def run_experiment(generations=100):
     for gen in range(1, generations + 1):
         key, eval_key = random.split(key)
         
-        # Hit Reward Annealing: Start very high (10.0) to prioritize contact, 
-        # decay to 0.5 over 500 generations to focus on winning.
+        # Dual Annealing Strategy:
+        # 1. Hit Reward: Start at 10.0, decay to 0.5 over 500 gens.
+        # 2. Net Reward: Start at 10.0, decay to 1.0 over 500 gens.
         hit_reward_weight = jnp.where(gen < 500, 10.0 - (gen / 500.0) * 9.5, 0.5)
+        net_reward_weight = jnp.where(gen < 500, 10.0 - (gen / 500.0) * 9.0, 1.0)
         
         batch_fitness = evaluate_population(
             jnp.stack(population_adj), 
             jnp.stack(population_weights), 
             eval_key,
-            hit_reward_weight
+            hit_reward_weight,
+            net_reward_weight
         )
         
         fitness_np = np.array(batch_fitness)
