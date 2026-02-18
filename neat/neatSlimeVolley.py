@@ -1,0 +1,207 @@
+import jax
+import jax.numpy as jnp
+from jax import grad, jit, vmap, random
+import optax
+import matplotlib.pyplot as plt
+import networkx as nx
+import numpy as np
+import sys
+import os
+
+# Add evojax to path to allow importing the task
+sys.path.insert(0, os.path.join(os.getcwd(), 'evojax'))
+from evojax.task.slimevolley import SlimeVolley
+
+# --- CONFIGURATION ---
+MAX_NODES = 32
+INPUT_IDX = jnp.arange(12) 
+BIAS_IDX = 12 
+OUTPUT_IDX = jnp.arange(MAX_NODES - 3, MAX_NODES) # 3 outputs: forward, backward, jump
+START_HIDDEN_IDX = 13
+LEARNING_RATE = 0.05
+TRAINING_STEPS = 0 # No backprop for RL, relying on structural and weight evolution
+COMPLEXITY_PENALTY = 0.001 
+POP_SIZE = 40 
+
+# --- 1. THE JAX ENGINE ---
+@jit
+def forward_pass(weights, adj, x):
+    node_values = jnp.zeros(MAX_NODES)
+    node_values = node_values.at[INPUT_IDX].set(x)
+    node_values = node_values.at[BIAS_IDX].set(1.0)
+    # Sequential update to handle DAG structure
+    for i in range(START_HIDDEN_IDX, MAX_NODES):
+        inflow = jnp.dot(node_values, weights[:, i] * adj[:, i])
+        node_values = node_values.at[i].set(jax.nn.leaky_relu(inflow))
+    return jax.nn.sigmoid(node_values[OUTPUT_IDX])
+
+# Vectorize over population members and their respective observations
+batch_forward = vmap(forward_pass, in_axes=(0, 0, 0))
+
+# --- 2. EVALUATION (RL FITNESS) ---
+task = SlimeVolley(test=False)
+
+@jit
+def evaluate_population(adj_batch, weights_batch, key):
+    keys = random.split(key, POP_SIZE)
+    state = task.reset(keys)
+    
+    def body_fn(carry, _):
+        state, total_reward = carry
+        actions = batch_forward(weights_batch, adj_batch, state.obs)
+        state, reward, done = task.step(state, actions)
+        return (state, total_reward + reward), None
+
+    # Run for the full 3000 steps of Slime Volley
+    (final_state, total_reward), _ = jax.lax.scan(body_fn, (state, jnp.zeros(POP_SIZE)), None, length=3000)
+    
+    # Fitness is total reward minus a small complexity penalty to favor simpler networks
+    penalty = COMPLEXITY_PENALTY * jnp.sum(adj_batch, axis=(1, 2))
+    return total_reward - penalty
+
+# --- 3. MUTATION LOGIC ---
+def mutate_add_connection(adj, key):
+    mask = jnp.triu(jnp.ones((MAX_NODES, MAX_NODES), dtype=bool), k=1)
+    # Prevent connections to input or bias nodes
+    mask = mask.at[:, :START_HIDDEN_IDX].set(False)
+    candidates = jnp.argwhere((adj == 0) & mask)
+    if len(candidates) == 0: return adj, False 
+    idx = random.choice(key, candidates)
+    return adj.at[idx[0], idx[1]].set(1.0), True
+
+def mutate_add_node(adj, weights, key):
+    connections = jnp.argwhere(adj > 0)
+    # Split connections that have enough room for a hidden node in between
+    valid_mask = (connections[:, 1] - connections[:, 0]) > 1
+    valid_connections = connections[valid_mask]
+    if len(valid_connections) == 0: return adj, weights, False
+    
+    idx = random.choice(key, valid_connections)
+    u, v = idx[0], idx[1]
+    
+    # Pick a hidden node index w such that u < w < v
+    w_options = jnp.arange(u + 1, v)
+    w_options = w_options[w_options >= START_HIDDEN_IDX]
+    if len(w_options) == 0: return adj, weights, False
+    
+    w = random.choice(key, w_options)
+    new_adj = adj.at[u, v].set(0.0).at[u, w].set(1.0).at[w, v].set(1.0).at[BIAS_IDX, w].set(1.0)
+    old_w = weights[u, v]
+    new_weights = weights.at[u, w].set(1.0).at[w, v].set(old_w).at[u, v].set(0.0).at[BIAS_IDX, w].set(random.normal(key))
+    return new_adj, new_weights, True
+
+def mutate_weights(weights, key):
+    k1, k2 = random.split(key)
+    jitter = random.normal(k1, weights.shape) * 0.1
+    reset_mask = random.uniform(k2, weights.shape) < 0.05
+    resets = random.normal(k2, weights.shape) * 1.0
+    return jnp.where(reset_mask, resets, weights + jitter)
+
+def mutate_structure(adj, weights, key, stagnant=False):
+    k1, k2, k3 = random.split(key, 3)
+    r = random.uniform(k1)
+    
+    node_prob = 0.4 if stagnant else 0.1
+    conn_prob = 0.8 if stagnant else 0.3
+    
+    if r < node_prob:
+        new_adj, new_weights, success = mutate_add_node(adj, weights, k2)
+        if not success: new_adj, success = mutate_add_connection(adj, k2); new_weights = weights
+    elif r < conn_prob:
+        new_adj, success = mutate_add_connection(adj, k2); new_weights = weights
+    else:
+        new_adj, new_weights = adj, mutate_weights(weights, k3)
+    return new_adj, new_weights
+
+def tournament_selection(fitness, key, k=3):
+    candidates = random.choice(key, jnp.arange(POP_SIZE), shape=(k,), replace=False)
+    # We maximize fitness in RL
+    return candidates[jnp.argmax(fitness[candidates])]
+
+# --- 4. VISUALIZATION ---
+def visualize_results(final_adj, final_weights, fitness_history, task_name):
+    fig = plt.figure(figsize=(12, 5))
+    ax1 = fig.add_subplot(121)
+    ax1.plot(fitness_history)
+    ax1.set_title(f'Fitness History ({task_name})')
+    ax1.set_xlabel('Generation')
+    ax1.set_ylabel('Fitness')
+
+    ax3 = fig.add_subplot(122)
+    G = nx.DiGraph()
+    rows, cols = np.where(final_adj > 0)
+    active = set(rows.tolist() + cols.tolist() + list(range(13)) + list(range(MAX_NODES-3, MAX_NODES)))
+    
+    pos = {}
+    for n in active:
+        if n < 12: pos[n] = (0, -n) # Inputs
+        elif n == 12: pos[n] = (0, 1) # Bias
+        elif n >= MAX_NODES-3: pos[n] = (2, -(n-(MAX_NODES-3))*4) # Outputs
+        else: pos[n] = (1, -n) # Hidden
+        
+    for r, c in zip(rows, cols): G.add_edge(r, c)
+    nx.draw(G, pos, ax=ax3, with_labels=True, node_color='lightgray', node_size=300, font_size=7)
+    ax3.set_title(f'Final Topology ({len(rows)} Conns)')
+    plt.tight_layout()
+    plt.savefig(f'neat_result_{task_name}.png')
+
+# --- 5. EXECUTION ---
+def run_experiment(generations=100):
+    print(f"\n--- Starting Experiment: SLIME VOLLEY ---")
+    key = random.PRNGKey(0)
+    
+    # INITIALIZATION
+    population_adj, population_weights = [], []
+    for i in range(POP_SIZE):
+        key, k_init = random.split(key)
+        # Initial minimal connections: input to outputs
+        a = jnp.zeros((MAX_NODES, MAX_NODES))
+        for out_idx in range(MAX_NODES-3, MAX_NODES):
+            a = a.at[0, out_idx].set(1.0).at[1, out_idx].set(1.0).at[BIAS_IDX, out_idx].set(1.0)
+        population_adj.append(a)
+        population_weights.append(random.normal(random.PRNGKey(i), (MAX_NODES, MAX_NODES)) * 0.1)
+    
+    best_overall_fitness, best_adj, best_weights = -float('inf'), None, None
+    fitness_history, stagnant_count = [], 0
+
+    for gen in range(1, generations + 1):
+        key, eval_key = random.split(key)
+        batch_fitness = evaluate_population(jnp.stack(population_adj), jnp.stack(population_weights), eval_key)
+        
+        fitness_np = np.array(batch_fitness)
+        best_gen_idx = np.argmax(fitness_np)
+        
+        if fitness_np[best_gen_idx] > best_overall_fitness + 1e-5:
+            best_overall_fitness, best_adj, best_weights = fitness_np[best_gen_idx], population_adj[best_gen_idx], population_weights[best_gen_idx]
+            stagnant_count = 0
+        else:
+            stagnant_count += 1
+        
+        is_stagnant = stagnant_count > 15
+        new_adj, new_weights = [best_adj], [best_weights]
+        
+        if is_stagnant:
+            print(f"Gen {gen} | Fitness: {best_overall_fitness:.3f} | !!! STAGNATION - SHOCK THERAPY !!!")
+            # Seismic mutation for variety
+            for _ in range(POP_SIZE - 1):
+                key, k_mut = random.split(key)
+                a, w = mutate_structure(best_adj, best_weights, k_mut, stagnant=True)
+                new_adj.append(a); new_weights.append(w)
+            stagnant_count = 0
+        else:
+            # Normal Tournament Selection and Mutation
+            for _ in range(POP_SIZE - 1):
+                key, k_t, k_m = random.split(key, 3)
+                p_idx = tournament_selection(batch_fitness, k_t)
+                c_a, c_w = mutate_structure(population_adj[p_idx], population_weights[p_idx], k_m)
+                new_adj.append(c_a); new_weights.append(c_w)
+        
+        population_adj, population_weights = new_adj, new_weights
+        if gen % 5 == 0: 
+            print(f"Gen {gen} | Best Fitness: {best_overall_fitness:.3f} | Conn: {int(jnp.sum(best_adj))}")
+        fitness_history.append(float(best_overall_fitness))
+    
+    visualize_results(best_adj, best_weights, fitness_history, "slimevolley")
+
+if __name__ == "__main__":
+    run_experiment(generations=100)
