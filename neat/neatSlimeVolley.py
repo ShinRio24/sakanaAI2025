@@ -1,6 +1,7 @@
 import jax
 import jax.numpy as jnp
 from jax import grad, jit, vmap, random
+from functools import partial
 import optax
 import matplotlib.pyplot as plt
 import networkx as nx
@@ -41,7 +42,7 @@ batch_forward = vmap(forward_pass, in_axes=(0, 0, 0))
 # --- 2. EVALUATION (RL FITNESS) ---
 task = SlimeVolley(test=False)
 
-@jit
+@partial(jit, static_argnums=(6,))
 def evaluate_population(adj_batch, weights_batch, key, hit_reward_weight, net_reward_weight, prox_reward_weight, stationary_opp=False):
     keys = random.split(key, POP_SIZE)
     state = task.reset(keys)
