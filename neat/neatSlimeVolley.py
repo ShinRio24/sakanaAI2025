@@ -47,21 +47,33 @@ def evaluate_population(adj_batch, weights_batch, key):
     state = task.reset(keys)
     
     def body_fn(carry, _):
-        state, total_reward = carry
-        actions = batch_forward(weights_batch, adj_batch, state.obs)
-        state, reward, done = task.step(state, actions)
+        prev_state, total_reward = carry
+        actions = batch_forward(weights_batch, adj_batch, prev_state.obs)
+        state, reward, done = task.step(prev_state, actions)
         
-        # 1. Survival Bonus (Time Bonus)
-        # Give a small reward for every timestep they stay alive.
-        reward += 0.001
+        # 1. Winning/Losing a Point (+10/-10)
+        reward *= 10.0
         
-        # 2. Directional/Velocity Rewards
-        # Reward the agent for hitting the ball forward (toward the opponent's side).
-        # Training agent is on the Right (positive X), Opponent is on the Left (negative X).
-        # So "Forward" means negative velocity (moving Left).
-        # state.obs[:, 6] is the ball's X velocity (bvx).
-        # We subtract it because negative velocity = positive reward.
-        reward -= state.obs[:, 6] * 0.01
+        # 2. Touching Ball (+0.5) and Proximity Reward
+        ball_x = state.game_state.ball.x
+        ball_y = state.game_state.ball.y
+        agent_x = state.game_state.agent_right.x
+        agent_y = state.game_state.agent_right.y
+        
+        d2 = (ball_x - agent_x)**2 + (ball_y - agent_y)**2
+        dist = jnp.sqrt(d2)
+        
+        # Event-based touching reward: +0.5
+        reward += jnp.where(d2 <= 4.5, 0.5, 0.0)
+        
+        # Proximity bonus: encourages tracking the ball
+        reward += (1.0 / (1.0 + dist)) * 0.01
+        
+        # 3. Ball crosses net (+1.0)
+        prev_ball_x = prev_state.game_state.ball.x
+        curr_ball_x = state.game_state.ball.x
+        crossed_net = (prev_ball_x > 0) & (curr_ball_x < 0)
+        reward += jnp.where(crossed_net, 1.0, 0.0)
         
         return (state, total_reward + reward), None
 
@@ -190,7 +202,7 @@ def run_experiment(generations=100):
         else:
             stagnant_count += 1
         
-        is_stagnant = stagnant_count > 15
+        is_stagnant = stagnant_count > 100
         new_adj, new_weights = [best_adj], [best_weights]
         
         if is_stagnant:
@@ -217,4 +229,4 @@ def run_experiment(generations=100):
     visualize_results(best_adj, best_weights, fitness_history, "slimevolley")
 
 if __name__ == "__main__":
-    run_experiment(generations=100)
+    run_experiment(generations=2000)
