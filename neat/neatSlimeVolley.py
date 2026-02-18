@@ -55,24 +55,23 @@ def evaluate_population(adj_batch, weights_batch, key, hit_reward_weight, net_re
         rel_obs = jnp.zeros_like(obs)
         
         # 1. Agent self-velocity (keep raw)
-        rel_obs = rel_obs.at[2:4].set(obs[:, 2:4])
+        rel_obs = rel_obs.at[:, 2:4].set(obs[:, 2:4])
         
         # 2. Relative Ball Position (bx - x, by - y)
-        rel_obs = rel_obs.at[4].set(obs[:, 4] - obs[:, 0])
-        rel_obs = rel_obs.at[5].set(obs[:, 5] - obs[:, 1])
+        rel_obs = rel_obs.at[:, 4].set(obs[:, 4] - obs[:, 0])
+        rel_obs = rel_obs.at[:, 5].set(obs[:, 5] - obs[:, 1])
         
         # 3. Ball Velocity (keep raw)
-        rel_obs = rel_obs.at[6:8].set(obs[:, 6:8])
+        rel_obs = rel_obs.at[:, 6:8].set(obs[:, 6:8])
         
         # 4. Relative Opponent Position (ox - x, oy - y)
-        rel_obs = rel_obs.at[8].set(obs[:, 8] - obs[:, 0])
-        rel_obs = rel_obs.at[9].set(obs[:, 9] - obs[:, 1])
+        rel_obs = rel_obs.at[:, 8].set(obs[:, 8] - obs[:, 0])
+        rel_obs = rel_obs.at[:, 9].set(obs[:, 9] - obs[:, 1])
         
         # 5. Opponent Velocity (keep raw)
-        rel_obs = rel_obs.at[10:12].set(obs[:, 10:12])
+        rel_obs = rel_obs.at[:, 10:12].set(obs[:, 10:12])
         
-        # Note: Index 0 and 1 (Agent X, Y) are now effectively 0 or can be used for 
-        # other relative features. We leave them as 0 to maintain input shape.
+        # Note: Index 0 and 1 (Agent X, Y) are now effectively 0.
         
         actions = batch_forward(weights_batch, adj_batch, rel_obs)
         state, reward, done = task.step(prev_state, actions)
