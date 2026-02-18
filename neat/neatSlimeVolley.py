@@ -50,6 +50,19 @@ def evaluate_population(adj_batch, weights_batch, key):
         state, total_reward = carry
         actions = batch_forward(weights_batch, adj_batch, state.obs)
         state, reward, done = task.step(state, actions)
+        
+        # 1. Survival Bonus (Time Bonus)
+        # Give a small reward for every timestep they stay alive.
+        reward += 0.001
+        
+        # 2. Directional/Velocity Rewards
+        # Reward the agent for hitting the ball forward (toward the opponent's side).
+        # Training agent is on the Right (positive X), Opponent is on the Left (negative X).
+        # So "Forward" means negative velocity (moving Left).
+        # state.obs[:, 6] is the ball's X velocity (bvx).
+        # We subtract it because negative velocity = positive reward.
+        reward -= state.obs[:, 6] * 0.01
+        
         return (state, total_reward + reward), None
 
     # Run for the full 3000 steps of Slime Volley
